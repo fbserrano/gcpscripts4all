@@ -1,0 +1,217 @@
+#!/usr/bin/env bash
+#
+# create-and-setup-vm.sh
+#
+# Creates a GCP VM (with GPU) and then SSHes into it to download & run a setup script.
+#
+# Usage:
+#   ./create-and-setup-vm.sh -n INSTANCE_NAME [-u SETUP_URL] [--skip-create]
+#
+# Examples:
+#   ./create-and-setup-vm.sh -n my-vm
+#   ./create-and-setup-vm.sh -n my-vm -u https://raw.githubusercontent.com/owner/repo/main/setup.sh
+#   ./create-and-setup-vm.sh -n my-vm --skip-create    # If VM already exists, just run setup on it
+#
+
+set -o errexit
+set -o pipefail
+set -o nounset
+
+# Defaults you can change
+MACHINE_TYPE="g2-standard-16"
+DISK_SIZE="100" # GB
+REGION="us-east1"
+DISK_IMAGE="projects/ubuntu-os-cloud/global/images/ubuntu-minimal-2510-questing-amd64-v20251024"
+ACCELERATOR_TYPE="nvidia-l4"
+ACCELERATOR_COUNT=1
+DEFAULT_SETUP_URL="https://raw.githubusercontent.com/fbserrano/webtopvmgpu/main/setup.sh" # change if needed
+
+# Helpers
+usage() {
+  cat <<EOF
+Usage: $0 -n INSTANCE_NAME [-u SETUP_URL] [--skip-create]
+
+Options:
+  -n INSTANCE_NAME   Name for the VM (required)
+  -u SETUP_URL       URL to the remote setup.sh to download and run (default: ${DEFAULT_SETUP_URL})
+  --skip-create      Skip creating the VM (useful when VM exists); script will ssh & run setup
+  -h                 Show this help
+EOF
+  exit 1
+}
+
+# parse args
+INSTANCE_NAME=""
+SETUP_URL="${DEFAULT_SETUP_URL}"
+SKIP_CREATE=false
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -n) INSTANCE_NAME="$2"; shift 2 ;;
+    -u) SETUP_URL="$2"; shift 2 ;;
+    --skip-create) SKIP_CREATE=true; shift ;;
+    -h) usage ;;
+    *) echo "Unknown arg: $1"; usage ;;
+  esac
+done
+
+if [[ -z "${INSTANCE_NAME}" ]]; then
+  echo "ERROR: Instance name is required."
+  usage
+fi
+
+# Basic environment checks
+if ! command -v gcloud >/dev/null 2>&1; then
+  echo "ERROR: gcloud CLI not found. Install and authenticate with 'gcloud auth login' first."
+  exit 1
+fi
+
+PROJECT_ID=$(gcloud config get-value project 2>/dev/null || true)
+if [[ -z "${PROJECT_ID}" ]]; then
+  echo "ERROR: No default project set. Run: gcloud config set project [PROJECT_ID]"
+  exit 1
+fi
+
+PROJECT_NUMBER=$(gcloud projects describe "${PROJECT_ID}" --format="value(projectNumber)")
+if [[ -z "${PROJECT_NUMBER}" ]]; then
+  echo "ERROR: Could not determine project number for ${PROJECT_ID}."
+  exit 1
+fi
+SERVICE_ACCOUNT_EMAIL="${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
+
+# Resource policy (derived)
+DISK_RESOURCE_POLICY="projects/${PROJECT_ID}/regions/${REGION}/resourcePolicies/default-schedule-1"
+
+# Function to find available zones in the region
+find_zones() {
+  echo "Fetching available zones in ${REGION}..."
+  mapfile -t ZONES_LIST < <(gcloud compute zones list --filter="region:(${REGION}) AND status:UP" --format="value(name)")
+  if [[ ${#ZONES_LIST[@]} -eq 0 ]]; then
+    echo "ERROR: No available zones found in ${REGION}."
+    return 1
+  fi
+  echo "Zones: ${ZONES_LIST[*]}"
+  return 0
+}
+
+# Creation logic (reuses your gcloud command)
+create_instance_in_zone() {
+  local zone="$1"
+  echo "Attempting to create instance ${INSTANCE_NAME} in zone ${zone}..."
+  gcloud compute instances create "${INSTANCE_NAME}" \
+    --project="${PROJECT_ID}" \
+    --zone="${zone}" \
+    --machine-type="${MACHINE_TYPE}" \
+    --network-interface=network-tier=PREMIUM,stack-type=IPV4_ONLY,subnet=default \
+    --can-ip-forward \
+    --maintenance-policy=TERMINATE \
+    --provisioning-model=STANDARD \
+    --service-account="${SERVICE_ACCOUNT_EMAIL}" \
+    --scopes=https://www.googleapis.com/auth/devstorage.read_only,https://www.googleapis.com/auth/logging.write,https://www.googleapis.com/auth/monitoring.write,https://www.googleapis.com/auth/service.management.readonly,https://www.googleapis.com/auth/servicecontrol,https://www.googleapis.com/auth/trace.append \
+    --accelerator=count=${ACCELERATOR_COUNT},type=${ACCELERATOR_TYPE} \
+    --enable-display-device \
+    --tags=http-server,https-server \
+    --create-disk=auto-delete=yes,boot=yes,device-name=${INSTANCE_NAME},disk-resource-policy=${DISK_RESOURCE_POLICY},image=${DISK_IMAGE},mode=rw,size=${DISK_SIZE},type=pd-ssd \
+    --no-shielded-secure-boot \
+    --shielded-vtpm \
+    --shielded-integrity-monitoring \
+    --labels=goog-ec-src=vm_add-gcloud \
+    --reservation-affinity=any \
+    --threads-per-core=2
+}
+
+# If not skipping, create VM. Try all available zones until success.
+SELECTED_ZONE=""
+if [[ "${SKIP_CREATE}" = false ]]; then
+  if ! find_zones; then
+    exit 1
+  fi
+
+  CREATED=false
+  for ZONE in "${ZONES_LIST[@]}"; do
+    if create_instance_in_zone "${ZONE}"; then
+      echo "✅ SUCCESS: Instance '${INSTANCE_NAME}' created in ${ZONE}."
+      SELECTED_ZONE="${ZONE}"
+      CREATED=true
+      break
+    else
+      echo "⚠️  Failed to create in ${ZONE}. Trying next zone..."
+    fi
+  done
+
+  if [[ "${CREATED}" = false ]]; then
+    echo "❌ FAILURE: Could not create instance in any available zone. Possible GPU stockout or quota issue."
+    exit 1
+  fi
+else
+  # Attempt to discover zone of an existing instance
+  echo "Skipping creation. Looking up existing instance ${INSTANCE_NAME}..."
+  SELECTED_ZONE=$(gcloud compute instances list --filter="name:${INSTANCE_NAME}" --format="value(zone.basename())" | head -n1 || true)
+  if [[ -z "${SELECTED_ZONE}" ]]; then
+    echo "ERROR: Could not find existing instance named ${INSTANCE_NAME}. Remove --skip-create or create instance first."
+    exit 1
+  fi
+  echo "Found instance in zone: ${SELECTED_ZONE}"
+fi
+
+# Get external IP
+echo "Retrieving external IP for ${INSTANCE_NAME}..."
+EXTERNAL_IP=$(gcloud compute instances describe "${INSTANCE_NAME}" --zone="${SELECTED_ZONE}" --format="get(networkInterfaces[0].accessConfigs[0].natIP)" || true)
+if [[ -z "${EXTERNAL_IP}" || "${EXTERNAL_IP}" == "None" ]]; then
+  echo "WARNING: No external IP assigned. Using gcloud compute ssh (it may still work with IAP)."
+else
+  echo "External IP: ${EXTERNAL_IP}"
+fi
+
+# Wait for SSH to be ready (try via gcloud compute ssh)
+echo "Waiting for SSH to become available on ${INSTANCE_NAME} (zone: ${SELECTED_ZONE})..."
+SSH_READY=false
+for i in {1..12}; do
+  # Try a simple command non-interactively
+  if gcloud compute ssh "${INSTANCE_NAME}" --zone="${SELECTED_ZONE}" --command="echo SSH_READY" --quiet >/dev/null 2>&1; then
+    SSH_READY=true
+    break
+  fi
+  echo "  Waiting... (${i}/12)"
+  sleep 5
+done
+
+if [[ "${SSH_READY}" = false ]]; then
+  echo "ERROR: SSH did not become available within the timeout. You can try 'gcloud compute ssh ${INSTANCE_NAME} --zone=${SELECTED_ZONE}' manually."
+  exit 1
+fi
+
+# Confirm and run remote setup script
+echo "About to run remote setup script on ${INSTANCE_NAME}: ${SETUP_URL}"
+read -p "Proceed? [y/N]: " yn
+case "${yn}" in
+  [Yy]* ) ;;
+  * ) echo "Aborted by user."; exit 0 ;;
+esac
+
+REMOTE_TMP="/tmp/webtopvmgpu-setup.sh"
+
+# Use curl on the VM to download and run the setup script (safer than piping via ssh)
+REMOTE_CMD=$(cat <<EOF
+set -o errexit
+set -o nounset
+set -o pipefail
+echo "Downloading setup script to ${REMOTE_TMP}..."
+if command -v curl >/dev/null 2>&1; then
+  curl -fsSL "${SETUP_URL}" -o "${REMOTE_TMP}"
+elif command -v wget >/dev/null 2>&1; then
+  wget -qO "${REMOTE_TMP}" "${SETUP_URL}"
+else
+  echo "ERROR: Neither curl nor wget is available on the VM."
+  exit 2
+fi
+chmod +x "${REMOTE_TMP}"
+echo "Running setup script (with sudo)..."
+sudo "${REMOTE_TMP}"
+EOF
+)
+
+echo "Executing remote commands..."
+gcloud compute ssh "${INSTANCE_NAME}" --zone="${SELECTED_ZONE}" --command="${REMOTE_CMD}" --quiet
+
+echo "✅ Done. If the setup script produced logs, check them on the VM or re-run gcloud compute ssh ${INSTANCE_NAME} --zone=${SELECTED_ZONE} to inspect."
