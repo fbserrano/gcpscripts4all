@@ -1,1 +1,1 @@
-Script to create and/or ocnfigure resources in GCP
+Script to create and/or configure resources in GCP
